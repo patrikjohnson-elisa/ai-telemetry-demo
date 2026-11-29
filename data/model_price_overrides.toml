@@ -1,0 +1,33 @@
+# Manual corrections to the model price table. See docs/model-prices.md.
+
+# Model IDs the tools report that differ from the model key. Each alias gets a
+# copy of its key's rows on every pricing route.
+[aliases]
+"claude-haiku-4-5-20251001" = "claude-haiku-4.5"
+"gemini-3-flash-preview" = "gemini-3-flash"
+"gemini-3.1-pro-preview" = "gemini-3.1-pro"
+"gpt-4o-mini-2024-07-18" = "gpt-4o-mini"
+"gpt-5.4-mini-2026-03-17" = "gpt-5.4-mini"
+
+# GitHub added the GPT-5.6 cache write prices on 2026-08-03 as a documentation
+# fix. They applied from launch. Terra and Luna get today's cache write price
+# before their 2026-07-30 price cut too; they weren't used then.
+[[backdate]]
+commit = "a5846f685"
+field = "cache_write"
+models = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]
+
+# Prices that replace or add rows for all time. USD per million tokens.
+[[prices]]
+pricing = "github-copilot"
+note = "free in Copilot"
+models = [
+  "copilot-nes-lysithea-14",
+  "copilot-nes-lysithea-24",
+  "copilot-nes-pandia-25",
+  "gpt-4o-mini",
+]
+input = 0
+cache_read = 0
+cache_write = 0
+output = 0

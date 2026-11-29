@@ -111,6 +111,18 @@ uv run --env-file .env scripts/manage_ai_normalization.py deploy
 
 <br>
 
+## Model prices
+
+A price table per model and pricing route, with GitHub Copilot's price history.
+See [docs/model-prices.md](docs/model-prices.md).
+
+```bash
+uv run scripts/update_model_prices.py build
+uv run --env-file .env scripts/update_model_prices.py upload
+```
+
+<br>
+
 ## Dashboards
 
 Dashboards on `ai_normalized` live in `openobserve/dashboards/`. See
