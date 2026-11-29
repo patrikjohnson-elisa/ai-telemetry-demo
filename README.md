@@ -118,6 +118,7 @@ See [docs/model-prices.md](docs/model-prices.md).
 
 ```bash
 uv run scripts/update_model_prices.py build
+uv run --env-file .env scripts/update_model_prices.py upload
 ```
 
 <br>

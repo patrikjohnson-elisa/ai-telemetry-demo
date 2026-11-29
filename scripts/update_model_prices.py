@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the model price table.
+"""Build the model price table, upload it to OpenObserve, and check it against reported credits.
 
 GitHub Copilot prices come from the git history of GitHub's published price
 table, so they are dated. The other pricing routes use today's prices from
@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
+import time
 import tomllib
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -26,6 +28,10 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PRICES_CSV = REPO_ROOT / "data/model_prices.csv"
 OVERRIDES = REPO_ROOT / "data/model_price_overrides.toml"
+DEFAULT_URL = os.environ.get("OPENOBSERVE_URL", "http://localhost:5080")
+DEFAULT_USER = os.environ.get("OPENOBSERVE_USER", "root@example.com")
+DEFAULT_ORG = "default"
+TABLE_NAME = "model_prices"
 
 GITHUB_REPO = "github/docs"
 GITHUB_PRICES_PATH = "data/tables/copilot/models-and-pricing.yml"
@@ -311,21 +317,116 @@ def build(path: Path) -> list[str]:
     return warnings
 
 
+# OpenObserve
+
+def upload(session: requests.Session, url: str, org: str, path: Path) -> None:
+    with path.open("rb") as handle:
+        response = session.post(
+            f"{url.rstrip('/')}/api/{org}/enrichment_tables/{TABLE_NAME}",
+            params={"append": "false"},
+            files={"file": (path.name, handle, "text/csv")},
+            timeout=60,
+        )
+    if not response.ok:
+        raise RuntimeError(f"Upload failed ({response.status_code}): {response.text}")
+
+
+CHECK_SQL = """
+SELECT day, model, count(*) AS calls, count(priced) AS priced,
+       SUM(CASE WHEN ABS(expected - nano) <= GREATEST(1e6, nano * 1e-4) THEN 1 ELSE 0 END) AS exact,
+       SUM(CASE WHEN ABS(expected - nano) > GREATEST(1e6, nano * 1e-4) AND reported_writes = 0 AND write_extra > 0
+                 AND ROUND((nano - expected) / write_extra) BETWEEN 0 AND uncached
+                 AND ABS(nano - expected - ROUND((nano - expected) / write_extra) * write_extra) <= GREATEST(1e6, nano * 1e-4)
+            THEN 1 ELSE 0 END) AS with_writes,
+       SUM(nano) / 1e9 AS reported_credits, SUM(expected) / 1e9 AS table_credits
+FROM (
+  SELECT date_trunc('day', to_timestamp_micros(r._timestamp)) AS day, r.model, r.nano, p.model AS priced,
+         r.input - r.cache_read - r.cache_write AS uncached, r.cache_write AS reported_writes,
+         (CAST(p.cache_write AS DOUBLE) - CAST(p.input AS DOUBLE)) * 100000 AS write_extra,
+         (  (r.input - r.cache_read - r.cache_write) * CAST(p.input AS DOUBLE)
+          + r.cache_read * CAST(p.cache_read AS DOUBLE)
+          + r.cache_write * CAST(p.cache_write AS DOUBLE)
+          + r.output * CAST(p.output AS DOUBLE)) * 100000 AS expected
+  FROM (
+    SELECT _timestamp,
+           COALESCE(gen_ai_response_model, gen_ai_request_model) AS model,
+           CAST(copilot_chat_copilot_usage_nano_aiu AS DOUBLE) AS nano,
+           COALESCE(CAST(gen_ai_usage_input_tokens AS BIGINT), 0) AS input,
+           COALESCE(CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT), 0) AS cache_read,
+           COALESCE(CAST(gen_ai_usage_cache_creation_input_tokens AS BIGINT), 0) AS cache_write,
+           COALESCE(CAST(gen_ai_usage_output_tokens AS BIGINT), 0) AS output
+    FROM vscode_copilot_raw
+    WHERE gen_ai_operation_name = 'chat' AND copilot_chat_copilot_usage_nano_aiu IS NOT NULL
+  ) r
+  LEFT JOIN enrich.model_prices p
+    ON p.pricing = 'github-copilot' AND r.model = p.model
+   AND r._timestamp >= CAST(p.valid_from AS BIGINT) AND r._timestamp < CAST(p.valid_to AS BIGINT)
+   AND r.input >= CAST(p.min_input_tokens AS BIGINT) AND r.input < CAST(p.max_input_tokens AS BIGINT)
+)
+GROUP BY day, model
+ORDER BY day, model
+"""
+
+
+def check(session: requests.Session, url: str, org: str, days: int) -> list[dict[str, Any]]:
+    """Price VS Code calls with the uploaded table and compare to the credits VS Code reported."""
+    now = int(time.time() * 1_000_000)
+    body = {"query": {
+        "sql": CHECK_SQL,
+        "start_time": max(BILLING_START, now - days * 24 * 60 * 60 * 1_000_000),
+        "end_time": now,
+        "size": 10_000,
+    }}
+    response = session.post(f"{url.rstrip('/')}/api/{org}/_search?type=traces", json=body, timeout=120)
+    if not response.ok:
+        raise RuntimeError(f"Check failed ({response.status_code}): {response.text}")
+    return response.json().get("hits", [])
+
+
+def print_check(hits: list[dict[str, Any]]) -> None:
+    print(f"{'day':<11} {'model':<28} {'calls':>6} {'priced':>6} {'exact':>6} {'writes':>6} {'reported':>10} {'table':>10}")
+    for hit in hits:
+        day = datetime.fromtimestamp(hit["day"] / 1_000_000, timezone.utc).date() if isinstance(hit["day"], int) else str(hit["day"])[:10]
+        flag = "" if hit["exact"] + hit["with_writes"] == hit["calls"] else "  <-"
+        print(
+            f"{day!s:<11} {hit['model']:<28} {hit['calls']:>6} {hit['priced']:>6} {hit['exact']:>6} {hit['with_writes']:>6} "
+            f"{hit['reported_credits']:>10.2f} {(hit['table_credits'] or 0):>10.2f}{flag}"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build",))
+    parser.add_argument("command", choices=("build", "upload", "check"))
     parser.add_argument("--csv", type=Path, default=PRICES_CSV)
+    parser.add_argument("--days", type=int, default=400, help="check: how far back to compare")
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--org", default=DEFAULT_ORG)
+    parser.add_argument("--username", default=DEFAULT_USER)
+    parser.add_argument("--password-env", default="OPENOBSERVE_PASSWORD")
     args = parser.parse_args()
 
-    for warning in build(args.csv):
-        print(f"warning: {warning}", file=sys.stderr)
-    print(f"Wrote {args.csv}")
+    if args.command == "build":
+        for warning in build(args.csv):
+            print(f"warning: {warning}", file=sys.stderr)
+        print(f"Wrote {args.csv}")
+        return 0
+
+    password = os.environ.get(args.password_env)
+    if not password:
+        raise SystemExit(f"Set {args.password_env} before running this command")
+    session = requests.Session()
+    session.auth = (args.username, password)
+    if args.command == "upload":
+        upload(session, args.url, args.org, args.csv)
+        print(f"Uploaded {args.csv} as enrichment table {TABLE_NAME}")
+    else:
+        print_check(check(session, args.url, args.org, args.days))
     return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (requests.RequestException, ValueError) as error:
+    except (requests.RequestException, RuntimeError, ValueError) as error:
         print(error, file=sys.stderr)
         raise SystemExit(1)

@@ -13,12 +13,17 @@ The main use is putting tokens in perspective, not exact billing:
   for all time.
 
 ```bash
-uv run scripts/update_model_prices.py build
+uv run scripts/update_model_prices.py build                    # rewrite the CSV
+uv run --env-file .env scripts/update_model_prices.py upload   # replace the enrichment table
+uv run --env-file .env scripts/update_model_prices.py check    # compare with VS Code's credits
 ```
 
 `build` lists the price file's commits with one GitHub API call. Set
 `GITHUB_TOKEN` (e.g. `GITHUB_TOKEN=$(gh auth token)`) if it hits the rate
 limit for anonymous requests.
+
+Upload the table before deploying dashboards that use it. Otherwise their
+panels fail with "stream not found".
 
 <br>
 
@@ -126,6 +131,27 @@ file.
   earlier versions where it was missing
 - `prices`: rows that replace a model's prices for all time, e.g. models that
   are free in Copilot (next edit suggestions, `gpt-4o-mini`)
+
+<br>
+
+## Checking against reported credits
+
+VS Code reports the GitHub AI credits each call consumed
+(`copilot_chat_copilot_usage_nano_aiu`, one credit is $0.01). `check` prices
+VS Code calls since 2026-06-01 with the uploaded table, and lists per day and
+model how many calls match exactly.
+
+VS Code reports no cache writes for OpenAI models, but GitHub charges them.
+The `writes` column counts calls that match once a whole number of the
+uncached input tokens is priced as cache writes. Token-based costs for these
+models are therefore too low; see "Known gaps".
+
+Rows marked `<-` have calls that match neither way. In November 2026 these
+were:
+
+- 25 GPT-5.6 Sol calls on 2026-08-31 and 09-01 without a context size, which
+  fit no price. Probably bad credit values.
+- One Claude Sonnet 5 call on 2026-09-07.
 
 <br>
 
